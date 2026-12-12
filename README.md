@@ -28,6 +28,7 @@ Listings that pass on the title are then looked up once more, so the seller's it
 - ⭐ priority 5: all three nice-to-haves, and confirmed desktop RAM
 - 👍 priority 4: two of the three
 - Other matches: priority 2 (quiet)
+- Auctions are included and judged on the current bid plus postage. A matching auction gets a second ⏰ alert (priority 4 or more) when it has 3 hours left, if the bid is still under £300
 - Daily "RAM watcher running" heartbeat at priority 1, from 08:00 UK time
 - Alerts are sent day and night. To hold them overnight, set `QUIET_HOURS` (UK hours, e.g. `0-8`) in the workflow's `env:`.
 

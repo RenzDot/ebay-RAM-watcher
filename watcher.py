@@ -39,6 +39,7 @@ MIN_FAST = 3000       # nice: faster than this (MHz / MT/s)
 # only 2, so 4x16GB kits are alerted with a "needs 4 slots" note.
 
 CATEGORY = "170083"   # Computer Components & Parts > Memory (RAM)
+AUCTION_SOON = timedelta(hours=3)   # second alert when a matching auction has this long left
 
 # Searches run every poll. Browse API keyword OR syntax: "(a, b, c)".
 # Keep this list short: the eBay Browse API allows 5,000 calls a day per key, shared with
@@ -175,7 +176,10 @@ def aspect(aspects, *names):
 
 
 def total_price(item):
-    price = float(item.get("price", {}).get("value", 1e9))
+    """Lowest price you could pay now: the Buy it now price, or the current bid for auctions
+    (auction listings have no "price", only "currentBidPrice")."""
+    prices = [float(item[k]["value"]) for k in ("price", "currentBidPrice") if item.get(k, {}).get("value")]
+    price = min(prices) if prices else 1e9
     ship = None
     for o in item.get("shippingOptions") or []:
         v = o.get("shippingCost", {}).get("value")
@@ -301,7 +305,9 @@ def ebay_search(token, q):
         "sort": "newlyListed",
         "limit": "200",
         "filter": f"price:[..{int(MAX_PRICE)}],priceCurrency:GBP,itemLocationCountry:GB,"
-                  "conditionIds:{1000|1500|2000|2010|2020|2030|2500|3000}",
+                  "conditionIds:{1000|1500|2000|2010|2020|2030|2500|3000},"
+                  # Without this the Browse API returns Buy it now listings only, no auctions.
+                  "buyingOptions:{FIXED_PRICE|AUCTION|BEST_OFFER}",
     }
     url = "https://api.ebay.com/buy/browse/v1/item_summary/search?" + urllib.parse.urlencode(params)
     return http(url, headers=ebay_headers(token)).get("itemSummaries", [])
@@ -328,11 +334,33 @@ def check(token, item):
     return classify(item, ebay_aspects(token, item)) if token else classify(item)
 
 
-def notify(topic, item, c, dry):
+def ends_in(item, now):
+    end = parse_time(item.get("itemEndDate", ""))
+    if not end:
+        return ""
+    left = end - now
+    if left.total_seconds() <= 0:
+        return "ended"
+    h, m = divmod(int(left.total_seconds() // 60), 60)
+    if h >= 24:
+        return f"ends {uk_time(end).strftime('%a %d %b %H:%M')} UK ({h // 24}d {h % 24}h)"
+    return f"ends {uk_time(end).strftime('%H:%M')} UK ({h}h {m}m left)"
+
+
+def notify(topic, item, c, dry, ending=False):
     star = {"star": "⭐ ", "good": "👍 ", "match": ""}[c["level"]]
     prio = {"star": 5, "good": 4, "match": 2}[c["level"]]
     opts = item.get("buyingOptions", [])
-    kind = "Auction (current bid)" if opts == ["AUCTION"] else ("Best offer" if "BEST_OFFER" in opts else "Buy it now")
+    if "AUCTION" in opts:
+        bids = item.get("bidCount", 0)
+        kind = f"Auction: current bid, {bids} bid{'s' if bids != 1 else ''}, " + ends_in(item, datetime.now(timezone.utc))
+        if item.get("price"):
+            kind += f" · Buy it now £{float(item['price']['value']):.0f}"
+    else:
+        kind = "Best offer" if "BEST_OFFER" in opts else "Buy it now"
+    if ending:
+        star = "⏰ " + star
+        prio = max(prio, 4)
     post = "postage unknown" if c["ship"] is None else ("free postage" if not c["ship"] else f"incl £{c['ship']:.2f} postage")
     layout = f"{c['sticks']}x{c['per']}GB" if c["sticks"] else "64GB (sticks?)"
     speed = f"{c['speed']}MHz" if c["speed"] else "speed ?"
@@ -464,25 +492,42 @@ def run():
                     items[it["itemId"]] = it
             except urllib.error.HTTPError as e:
                 print(f"search failed ({e.code}): {q[:40]}", file=sys.stderr)
+        auctions = state.setdefault("auctions", {})     # matching auctions: id -> end time
+        ending_sent = state.setdefault("ending_sent", {})
+
+        def alert(it, c, ending=False):
+            nonlocal sent
+            payload = notify(topic, it, c, dry, ending)
+            if dry:
+                pass
+            elif is_quiet(now):
+                state.setdefault("held", []).append(payload)  # sent when quiet hours end
+            else:
+                send(payload)
+            sent += 1
+
         for iid, it in items.items():
-            if iid in state["seen"]:
-                continue
-            state["seen"][iid] = now.isoformat(timespec="seconds")
-            created = parse_time(it.get("itemCreationDate", ""))
-            # On first run (or lost state) only alert for very fresh listings, to avoid a flood.
-            max_age = timedelta(minutes=30) if seeding else timedelta(days=2)
-            if not show_all and created and now - created > max_age:
-                continue
-            c = check(token, it)
-            if c:
-                payload = notify(topic, it, c, dry)
-                if dry:
-                    pass
-                elif is_quiet(now):
-                    state.setdefault("held", []).append(payload)  # sent when quiet hours end
-                else:
-                    send(payload)
-                sent += 1
+            is_auction = "AUCTION" in it.get("buyingOptions", [])
+            if iid not in state["seen"]:
+                state["seen"][iid] = now.isoformat(timespec="seconds")
+                created = parse_time(it.get("itemCreationDate", ""))
+                # On first run (or lost state) only alert for very fresh listings, to avoid a flood.
+                max_age = timedelta(minutes=30) if seeding else timedelta(days=2)
+                fresh = show_all or not created or now - created <= max_age
+                # Older auctions are still checked, so they can get the "ending soon" alert.
+                if fresh or is_auction:
+                    c = check(token, it)
+                    if c and is_auction:
+                        auctions[iid] = it.get("itemEndDate", "")
+                    if c and fresh:
+                        alert(it, c)
+            # Second alert for a matching auction near its end, if the bid is still under the limit.
+            end = parse_time(auctions.get(iid, ""))
+            if end and iid not in ending_sent and timedelta(0) < end - now <= AUCTION_SOON:
+                ending_sent[iid] = auctions[iid]
+                c = classify(it)
+                if c:
+                    alert(it, c, ending=True)
         if show_all:
             break
         if not dry:
@@ -491,6 +536,9 @@ def run():
     # Forget listings after 30 days.
     cutoff = now - timedelta(days=30)
     state["seen"] = {k: v for k, v in state["seen"].items() if (parse_time(v) or now) > cutoff}
+    for key in ("auctions", "ending_sent"):   # forget auctions a day after they end
+        state[key] = {k: v for k, v in state.get(key, {}).items()
+                      if (parse_time(v) or now) > now - timedelta(days=1)}
 
     quiet = is_quiet(now)
     held_sent = 0
